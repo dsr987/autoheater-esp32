@@ -499,7 +499,7 @@ void physicalButtonsTask(uint32_t now) {
   if (reading != buttonCandidate) {
     buttonCandidate = reading;
     buttonCandidateSinceMs = now;
-    Serial.printf("[BUTTON] ADC=%d mV candidate=%u\\n", buttonLastMillivolts, unsigned(reading));
+    Serial.printf("[BUTTON] ADC=%d mV candidate=%u\n", buttonLastMillivolts, unsigned(reading));
     return;
   }
 
