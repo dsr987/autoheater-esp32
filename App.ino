@@ -36,8 +36,22 @@ constexpr char AP_SSID[] = "Autoheater";
 constexpr char AP_PASSWORD[] = "12345678";  // Заменить перед эксплуатацией.
 constexpr char OTA_USERNAME[] = "admin";    // Заменить перед эксплуатацией.
 constexpr char OTA_PASSWORD[] = "admin";    // Заменить перед эксплуатацией.
-constexpr int PIN_HEATER_RX = 16, PIN_HEATER_TX = 17;
-constexpr int PIN_OLED_SDA = 21, PIN_OLED_SCL = 22;
+constexpr int PIN_HEATER_RX = 4, PIN_HEATER_TX = 3;
+constexpr int PIN_OLED_SDA = 6, PIN_OLED_SCL = 7;
+
+// =====================================================
+// BUTTON ADC CALIBRATION
+// Expected voltage levels from the 10k/20k/30k ladder
+// with a 10k pulldown: A ~= 1650mV, STOP ~= 1100mV,
+// C ~= 825mV. Replace these limits after measuring the
+// assembled board with a multimeter / serial ADC readings.
+// =====================================================
+constexpr int BUTTON_ADC_PIN = 1;
+constexpr int BUTTON_A_MIN_MV = 1450, BUTTON_A_MAX_MV = 1850;
+constexpr int BUTTON_STOP_MIN_MV = 900, BUTTON_STOP_MAX_MV = 1300;
+constexpr int BUTTON_C_MIN_MV = 650, BUTTON_C_MAX_MV = 1000;
+constexpr uint32_t BUTTON_DEBOUNCE_MS = 50;
+constexpr uint32_t BUTTON_SCAN_INTERVAL_MS = 10;
 constexpr uint32_t HEATER_BAUD = 9600;
 constexpr uint32_t CONSOLE_BAUD = 115200;
 constexpr uint32_t FRAME_INTERBYTE_TIMEOUT_MS = 40;
@@ -159,6 +173,10 @@ uint32_t lastRxMs = 0, lastPanelActivityMs = 0, nextTxAtMs = 0;
 uint32_t lastSilentPollMs = 0, lastUiUpdateMs = 0, lastOledUpdateMs = 0;
 uint32_t validFrames = 0, invalidFrames = 0;
 uint8_t silentPollIndex = 0;
+
+enum PhysicalButton : uint8_t { BUTTON_NONE, BUTTON_A, BUTTON_STOP, BUTTON_C };
+PhysicalButton buttonCandidate = BUTTON_NONE, buttonStable = BUTTON_NONE;
+uint32_t buttonCandidateSinceMs = 0, lastButtonScanMs = 0;
 constexpr size_t DIAGNOSTIC_LOG_CAPACITY = 64;
 enum DiagnosticKind : uint8_t { DIAG_UNKNOWN_STATE, DIAG_UNKNOWN_ERROR, DIAG_UNKNOWN_REGISTER, DIAG_UNKNOWN_FRAME };
 struct DiagnosticEntry {
@@ -436,6 +454,57 @@ bool commandPower(int direction) {
   }
   powerOverride = true;
   return enqueueWriteFloat(0x01, desiredPower);
+}
+
+PhysicalButton readPhysicalButton() {
+  const int millivolts = analogReadMilliVolts(BUTTON_ADC_PIN);
+  if (millivolts >= BUTTON_A_MIN_MV && millivolts <= BUTTON_A_MAX_MV) return BUTTON_A;
+  if (millivolts >= BUTTON_STOP_MIN_MV && millivolts <= BUTTON_STOP_MAX_MV) return BUTTON_STOP;
+  if (millivolts >= BUTTON_C_MIN_MV && millivolts <= BUTTON_C_MAX_MV) return BUTTON_C;
+  return BUTTON_NONE;
+}
+
+void handlePhysicalButton(PhysicalButton button) {
+  switch (button) {
+    case BUTTON_A:
+      if (!commandPower(+1)) Serial.println("[BUTTON] A: power-up command rejected");
+      break;
+    case BUTTON_C:
+      if (!commandPower(-1)) Serial.println("[BUTTON] C: power-down command rejected");
+      break;
+    case BUTTON_STOP:
+      // Same protocol actions as the web UI. The heater controller
+      // decides what to do after receiving the command.
+      if (heater.stateReceived && heater.state == 0x00) {
+        if (!commandStart()) Serial.println("[BUTTON] STOP: start command rejected");
+      } else {
+        if (!commandStop()) Serial.println("[BUTTON] STOP: stop command queue full");
+      }
+      break;
+    case BUTTON_NONE:
+      break;
+  }
+}
+
+void physicalButtonsTask(uint32_t now) {
+  if (uint32_t(now - lastButtonScanMs) < BUTTON_SCAN_INTERVAL_MS) return;
+  lastButtonScanMs = now;
+
+  const PhysicalButton reading = readPhysicalButton();
+  if (reading != buttonCandidate) {
+    buttonCandidate = reading;
+    buttonCandidateSinceMs = now;
+    return;
+  }
+
+  if (reading != buttonStable &&
+      uint32_t(now - buttonCandidateSinceMs) >= BUTTON_DEBOUNCE_MS) {
+    const PhysicalButton previous = buttonStable;
+    buttonStable = reading;
+    // Trigger once on the transition from released to pressed.
+    if (previous == BUTTON_NONE && buttonStable != BUTTON_NONE)
+      handlePhysicalButton(buttonStable);
+  }
 }
 
 void silentPollTask(uint32_t now) {
@@ -735,6 +804,10 @@ void setup() {
   Serial.begin(CONSOLE_BAUD);
   delay(200);
   Serial.println("\nAutoheater ESP32 v0.0.4");
+  pinMode(BUTTON_ADC_PIN, INPUT);
+  analogReadResolution(12);
+  analogSetPinAttenuation(BUTTON_ADC_PIN, ADC_11db);
+
   Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
   Wire.setClock(400000);
   oledReady = display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
@@ -756,6 +829,7 @@ void loop() {
   pumpRx();
   const uint32_t now = millis();
   wifiTask(now);
+  physicalButtonsTask(now);
   expirePendingResponse(now);
   silentPollTask(now);
   injectTask();
