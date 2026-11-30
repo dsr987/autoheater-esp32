@@ -1,7 +1,10 @@
 /*
  * Autoheater ESP32
- * FIRMWARE_VERSION: 0.0.5
+ * FIRMWARE_VERSION: 0.0.6
  * CHANGELOG_START
+ * - Добавлена поддержка ESP32-C3 SuperMini с UART RX GPIO4, TX GPIO3 и OLED I²C GPIO6/GPIO7.
+ * - Добавлены три физические кнопки через резистивную матрицу на ADC1 GPIO1 с антидребезгом.
+ * - Физические кнопки отправляют те же команды, что и веб-интерфейс; пороги ADC вынесены в блок BUTTON ADC CALIBRATION.
  * - Добавлено сохранение выбранной ступени мощности 1–5 в NVS и восстановление при запуске.
  * - Подтверждены состояния 0x00 (ожидание) и 0x04 (продувка после остановки); 0x0D — гипотеза «дожиг топлива».
  * - В веб-интерфейсе отображаются текст состояния и код состояния; OLED показывает только текст.
@@ -803,7 +806,7 @@ void setupWeb() {
 void setup() {
   Serial.begin(CONSOLE_BAUD);
   delay(200);
-  Serial.println("\nAutoheater ESP32 v0.0.4");
+  Serial.println("\nAutoheater ESP32 v0.0.6");
   pinMode(BUTTON_ADC_PIN, INPUT);
   analogReadResolution(12);
   analogSetPinAttenuation(BUTTON_ADC_PIN, ADC_11db);
