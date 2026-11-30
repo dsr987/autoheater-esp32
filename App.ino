@@ -52,7 +52,7 @@ constexpr int PIN_OLED_SDA = 6, PIN_OLED_SCL = 7;
 constexpr int BUTTON_ADC_PIN = 1;
 constexpr int BUTTON_A_MIN_MV = 1450, BUTTON_A_MAX_MV = 1850;
 constexpr int BUTTON_STOP_MIN_MV = 900, BUTTON_STOP_MAX_MV = 1300;
-constexpr int BUTTON_C_MIN_MV = 650, BUTTON_C_MAX_MV = 1000;
+constexpr int BUTTON_C_MIN_MV = 650, BUTTON_C_MAX_MV = 900;
 constexpr uint32_t BUTTON_DEBOUNCE_MS = 50;
 constexpr uint32_t BUTTON_SCAN_INTERVAL_MS = 10;
 constexpr uint32_t HEATER_BAUD = 9600;
@@ -180,6 +180,7 @@ uint8_t silentPollIndex = 0;
 enum PhysicalButton : uint8_t { BUTTON_NONE, BUTTON_A, BUTTON_STOP, BUTTON_C };
 PhysicalButton buttonCandidate = BUTTON_NONE, buttonStable = BUTTON_NONE;
 uint32_t buttonCandidateSinceMs = 0, lastButtonScanMs = 0;
+int buttonLastMillivolts = 0;
 constexpr size_t DIAGNOSTIC_LOG_CAPACITY = 64;
 enum DiagnosticKind : uint8_t { DIAG_UNKNOWN_STATE, DIAG_UNKNOWN_ERROR, DIAG_UNKNOWN_REGISTER, DIAG_UNKNOWN_FRAME };
 struct DiagnosticEntry {
@@ -461,6 +462,7 @@ bool commandPower(int direction) {
 
 PhysicalButton readPhysicalButton() {
   const int millivolts = analogReadMilliVolts(BUTTON_ADC_PIN);
+  buttonLastMillivolts = millivolts;
   if (millivolts >= BUTTON_A_MIN_MV && millivolts <= BUTTON_A_MAX_MV) return BUTTON_A;
   if (millivolts >= BUTTON_STOP_MIN_MV && millivolts <= BUTTON_STOP_MAX_MV) return BUTTON_STOP;
   if (millivolts >= BUTTON_C_MIN_MV && millivolts <= BUTTON_C_MAX_MV) return BUTTON_C;
@@ -497,6 +499,7 @@ void physicalButtonsTask(uint32_t now) {
   if (reading != buttonCandidate) {
     buttonCandidate = reading;
     buttonCandidateSinceMs = now;
+    Serial.printf("[BUTTON] ADC=%d mV candidate=%u\\n", buttonLastMillivolts, unsigned(reading));
     return;
   }
 
