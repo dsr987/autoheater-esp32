@@ -130,6 +130,29 @@ jobs:
           cp "$APP" dist/autoheater-esp32.bin
           sha256sum dist/autoheater-esp32.bin > dist/autoheater-esp32.bin.sha256
 
+      - name: Compile Autoheater firmware for ESP32-C3 SuperMini
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/autoheater-c3-build"
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32c3 \
+            --build-property compiler.cpp.extra_flags="-DELEGANTOTA_USE_ASYNC_WEBSERVER=1" \
+            --build-path "$RUNNER_TEMP/autoheater-c3-build" \
+            "$RUNNER_TEMP/Autoheater"
+
+          APP="$RUNNER_TEMP/autoheater-c3-build/Autoheater.ino.bin"
+          test -s "$APP"
+          APP_SIZE="$(stat -c%s "$APP")"
+          OTA_SLOT_SIZE=$((0x140000))
+          if [ "$APP_SIZE" -gt "$OTA_SLOT_SIZE" ]; then
+            echo "::error::ESP32-C3 app ($APP_SIZE bytes) exceeds OTA slot ($OTA_SLOT_SIZE bytes)"
+            exit 1
+          fi
+
+          cp "$APP" dist/autoheater-esp32-c3.bin
+          sha256sum dist/autoheater-esp32-c3.bin > dist/autoheater-esp32-c3.bin.sha256
+
       - name: Verify release tag
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
