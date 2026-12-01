@@ -1,10 +1,10 @@
 /*
  * Autoheater ESP32
- * FIRMWARE_VERSION: 0.0.7
+ * FIRMWARE_VERSION: 0.0.8
  * CHANGELOG_START
- * - Пороги кнопок ADC1 GPIO1 откалиброваны по измерениям собранной платы: A ≈ 3,3 В, STOP ≈ 1,6 В, C ≈ 1,1 В.
- * - Сохранён антидребезг 50 мс, сканирование каждые 10 мс и однократное действие на одно нажатие до отпускания.
- * - Документация сборки обновлена под фактически использованную резистивную цепочку кнопок.
+ * - OLED переработан: слева крупный номер программы P1–P5, справа температура и краткий статус отопителя на русском.
+ * - OLED автоматически выключается через 5 минут бездействия и пробуждается от физической кнопки или нажатия кнопки веб-интерфейса.
+ * - Таймер сна использует разницу millis() без накопительных счётчиков и безопасен при переполнении millis().
  * CHANGELOG_END
  *
  * Единственный исходник прошивки. index.html в корне репозитория встраивается
@@ -61,6 +61,7 @@ constexpr uint32_t SILENT_POLL_INTERVAL_MS = 250;
 constexpr uint32_t TELEMETRY_STALE_MS = 5000;
 constexpr uint32_t UI_UPDATE_INTERVAL_MS = 500;
 constexpr uint32_t OLED_UPDATE_INTERVAL_MS = 1000;
+constexpr uint32_t OLED_SLEEP_TIMEOUT_MS = 5UL * 60UL * 1000UL;
 constexpr size_t MAX_FRAME_DATA = 32;
 constexpr size_t TX_QUEUE_SIZE = 32;
 constexpr float POWER_LEVELS[] = {1000.0f, 1900.0f, 2800.0f, 3700.0f, 4600.0f};
@@ -169,6 +170,9 @@ size_t echoLength = 0, echoIndex = 0;
 uint32_t echoDeadlineMs = 0;
 uint32_t lastRxMs = 0, lastPanelActivityMs = 0, nextTxAtMs = 0;
 uint32_t lastSilentPollMs = 0, lastUiUpdateMs = 0, lastOledUpdateMs = 0;
+volatile uint32_t lastUserActivityMs = 0;
+volatile bool oledWakeRequested = false;
+bool oledSleeping = false;
 uint32_t validFrames = 0, invalidFrames = 0;
 uint8_t silentPollIndex = 0;
 
@@ -464,7 +468,32 @@ PhysicalButton readPhysicalButton() {
   return BUTTON_NONE;
 }
 
+void requestOledWake() {
+  lastUserActivityMs = millis();
+  oledWakeRequested = true;
+}
+
+void oledPowerTask(uint32_t now) {
+  if (!oledReady) return;
+
+  if (oledWakeRequested) {
+    oledWakeRequested = false;
+    if (oledSleeping) {
+      display.ssd1306_command(SSD1306_DISPLAYON);
+      oledSleeping = false;
+      lastOledUpdateMs = 0;
+    }
+  }
+
+  if (!oledSleeping &&
+      uint32_t(now - lastUserActivityMs) >= OLED_SLEEP_TIMEOUT_MS) {
+    display.ssd1306_command(SSD1306_DISPLAYOFF);
+    oledSleeping = true;
+  }
+}
+
 void handlePhysicalButton(PhysicalButton button) {
+  requestOledWake();
   switch (button) {
     case BUTTON_A:
       if (!commandPower(+1)) Serial.println("[BUTTON] A: power-up command rejected");
@@ -561,12 +590,10 @@ int selectedPowerLevel(float power) {
 }
 
 void drawOled() {
-  if (!oledReady) return;
+  if (!oledReady || oledSleeping) return;
 
-  const float shownPower = powerOverride ? desiredPower :
-      (isfinite(heaterPower) ? heaterPower : panelPower);
   const int programNumber = savedProgramLevel;
-  char status[24];
+  char status[16];
 
   if (!heaterIsLive()) {
     strcpy(status, "НЕТ СВЯЗИ");
@@ -576,12 +603,12 @@ void drawOled() {
     switch (heater.state) {
       case 0x00: strcpy(status, "ОЖИДАНИЕ"); break;
       case 0x04: strcpy(status, "ПРОДУВКА"); break;
-      case 0x0D: strcpy(status, "ДОЖИГ ТОПЛИВА*"); break;
+      case 0x0D: strcpy(status, "ДОЖИГ"); break;
       case 0x20: strcpy(status, "ПРОГРЕВ"); break;
       case 0x24: strcpy(status, "РОЗЖИГ"); break;
-      case 0x25: strcpy(status, "ПЛАМЯ ЕСТЬ"); break;
+      case 0x25: strcpy(status, "ПЛАМЯ"); break;
       case 0x27: strcpy(status, "РАЗГОН"); break;
-      case 0x2F: strcpy(status, "ВЫХОД НА РЕЖИМ"); break;
+      case 0x2F: strcpy(status, "НА РЕЖИМЕ"); break;
       case 0x38: strcpy(status, "ПЕРЕХОД"); break;
       case 0x2E: strcpy(status, "РАБОТА"); break;
       default: strcpy(status, "НЕИЗВЕСТНО"); break;
@@ -591,30 +618,29 @@ void drawOled() {
   display.clearDisplay();
   display.setTextColor(SSD1306_WHITE);
 
-  oledFont.setFontMode(1);
-  oledFont.setForegroundColor(SSD1306_WHITE);
-  oledFont.setFont(u8g2_font_6x12_t_cyrillic);
-  oledFont.setCursor(0, 11);
-  oledFont.print("РЕЖИМ");
-  oledFont.setCursor(61, 11);
-  oledFont.print("ТЕМП.");
+  // Four logical areas: full-height program panel on the left,
+  // temperature above status on the right.
+  display.drawLine(64, 0, 64, 63, SSD1306_WHITE);
+  display.drawLine(65, 32, 127, 32, SSD1306_WHITE);
 
   display.setTextSize(3);
-  display.setCursor(17, 18);
-  if (programNumber > 0) display.print(programNumber);
-  else display.print("-");
+  const int program = constrain(programNumber, 1, 5);
+  display.setCursor(8, 20);
+  display.print("P");
+  display.print(program);
 
   display.setTextSize(2);
-  display.setCursor(62, 19);
+  display.setCursor(70, 8);
   if (isfinite(heater.nodeTemperature)) {
     display.print(int(lroundf(heater.nodeTemperature)));
-    display.setTextSize(1);
-    display.print(" C");
   } else {
     display.print("--");
   }
 
-  oledFont.setCursor(0, 62);
+  oledFont.setFontMode(1);
+  oledFont.setForegroundColor(SSD1306_WHITE);
+  oledFont.setFont(u8g2_font_6x12_t_cyrillic);
+  oledFont.setCursor(66, 53);
   oledFont.print(status);
   display.display();
 }
@@ -783,7 +809,9 @@ void setupWeb() {
         info->opcode != WS_TEXT || !length || length > 16) return;
     char command[17] = {};
     memcpy(command, data, length);
-    if (strcmp(command, "start") == 0) {
+    if (strcmp(command, "wake") == 0) {
+      requestOledWake();
+    } else if (strcmp(command, "start") == 0) {
       if (!commandStart()) Serial.println("[WARN] Start rejected: heater offline or TX queue full");
     } else if (strcmp(command, "stop") == 0) {
       if (!commandStop()) Serial.println("[WARN] Stop queue full");
@@ -819,6 +847,7 @@ void setup() {
   HeaterSerial.begin(HEATER_BAUD, SERIAL_8N1, PIN_HEATER_RX, PIN_HEATER_TX);
 
   const uint32_t now = millis();
+  lastUserActivityMs = now;
   lastRxMs = now;
   lastPanelActivityMs = now;
   lastSilentPollMs = now - SILENT_POLL_INTERVAL_MS;
@@ -831,6 +860,7 @@ void loop() {
   const uint32_t now = millis();
   wifiTask(now);
   physicalButtonsTask(now);
+  oledPowerTask(now);
   expirePendingResponse(now);
   silentPollTask(now);
   injectTask();
@@ -839,7 +869,7 @@ void loop() {
     lastUiUpdateMs = now;
     broadcastState();
   }
-  if (uint32_t(now - lastOledUpdateMs) >= OLED_UPDATE_INTERVAL_MS) {
+  if (!oledSleeping && uint32_t(now - lastOledUpdateMs) >= OLED_UPDATE_INTERVAL_MS) {
     lastOledUpdateMs = now;
     drawOled();
   }
