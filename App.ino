@@ -2,9 +2,9 @@
  * Autoheater ESP32
  * FIRMWARE_VERSION: 0.0.8
  * CHANGELOG_START
- * - OLED переработан: слева крупный номер программы P1–P5, справа температура и краткий статус отопителя на русском.
- * - OLED автоматически выключается через 5 минут бездействия и пробуждается от физической кнопки или нажатия кнопки веб-интерфейса.
- * - Таймер сна использует разницу millis() без накопительных счётчиков и безопасен при переполнении millis().
+ * - DEMO: автономная демонстрация OLED и физических кнопок без подключения к отопителю.
+ * - Последовательность прогрева эмулируется с интервалом 3 секунды до состояния «РАБОТА».
+ * - Веб-интерфейс отключён; Wi-Fi и ElegantOTA оставлены для беспроводного обновления.
  * CHANGELOG_END
  *
  * Единственный исходник прошивки. index.html в корне репозитория встраивается
@@ -13,6 +13,7 @@
  * UART: RX GPIO16 через делитель 10k/20k; TX GPIO17 только через 1N4148.
  * Общая GND. Никогда не подключать линию 5 В напрямую к GPIO ESP32.
  */
+#define AUTOHEATER_DEMO_MODE 1
 #define ELEGANTOTA_USE_ASYNC_WEBSERVER 1
 #include <Arduino.h>
 #include <WiFi.h>
@@ -65,6 +66,9 @@ constexpr uint32_t OLED_SLEEP_TIMEOUT_MS = 5UL * 60UL * 1000UL;
 constexpr size_t MAX_FRAME_DATA = 32;
 constexpr size_t TX_QUEUE_SIZE = 32;
 constexpr float POWER_LEVELS[] = {1000.0f, 1900.0f, 2800.0f, 3700.0f, 4600.0f};
+constexpr uint32_t DEMO_STAGE_INTERVAL_MS = 3000;
+constexpr uint8_t DEMO_STATES[] = {0x20, 0x24, 0x25, 0x27, 0x2F, 0x2E};
+constexpr float DEMO_TEMPERATURES[] = {20.0f, 28.0f, 38.0f, 48.0f, 58.0f, 65.0f};
 constexpr uint8_t POLL_REGISTERS[] = {0x50, 0x0C, 0x0B, 0x20, 0x24, 0x16, 0x10, 0x01};
 
 HardwareSerial HeaterSerial(1);
@@ -175,6 +179,9 @@ volatile bool oledWakeRequested = false;
 bool oledSleeping = false;
 uint32_t validFrames = 0, invalidFrames = 0;
 uint8_t silentPollIndex = 0;
+bool demoHeating = false;
+uint8_t demoStageIndex = 0;
+uint32_t demoStageStartedMs = 0;
 
 enum PhysicalButton : uint8_t { BUTTON_NONE, BUTTON_A, BUTTON_STOP, BUTTON_C };
 PhysicalButton buttonCandidate = BUTTON_NONE, buttonStable = BUTTON_NONE;
@@ -231,8 +238,12 @@ bool enqueueRead(uint8_t reg) {
   return enqueueFrame(frame, sizeof(frame));
 }
 bool heaterIsLive() {
+#if AUTOHEATER_DEMO_MODE
+  return true;
+#else
   return heater.lastResponseMs &&
          uint32_t(millis() - heater.lastResponseMs) < TELEMETRY_STALE_MS;
+#endif
 }
 void clearPendingResponse() {
   awaitingResponse = false;
@@ -492,8 +503,61 @@ void oledPowerTask(uint32_t now) {
   }
 }
 
+void saveDemoProgram(int direction) {
+  savedProgramLevel = uint8_t(constrain(int(savedProgramLevel) + direction, 1, 5));
+  desiredPower = POWER_LEVELS[savedProgramLevel - 1];
+  Preferences preferences;
+  if (preferences.begin("heater", false)) {
+    preferences.putUChar("program", savedProgramLevel);
+    preferences.end();
+  }
+}
+
+void startDemoHeating(uint32_t now) {
+  demoHeating = true;
+  demoStageIndex = 0;
+  demoStageStartedMs = now;
+  heater.state = DEMO_STATES[0];
+  heater.stateReceived = true;
+  heater.error = 0xFF;
+  heater.errorReceived = true;
+  heater.nodeTemperature = DEMO_TEMPERATURES[0];
+  heater.lastResponseMs = now;
+}
+
+void stopDemoHeating(uint32_t now) {
+  demoHeating = false;
+  demoStageIndex = 0;
+  heater.state = 0x00;
+  heater.stateReceived = true;
+  heater.nodeTemperature = 20.0f;
+  heater.lastResponseMs = now;
+}
+
+void demoTask(uint32_t now) {
+  if (!demoHeating) return;
+  heater.lastResponseMs = now;
+  if (demoStageIndex + 1 >= sizeof(DEMO_STATES) / sizeof(DEMO_STATES[0])) return;
+  if (uint32_t(now - demoStageStartedMs) < DEMO_STAGE_INTERVAL_MS) return;
+  ++demoStageIndex;
+  demoStageStartedMs = now;
+  heater.state = DEMO_STATES[demoStageIndex];
+  heater.nodeTemperature = DEMO_TEMPERATURES[demoStageIndex];
+}
+
 void handlePhysicalButton(PhysicalButton button) {
   requestOledWake();
+#if AUTOHEATER_DEMO_MODE
+  switch (button) {
+    case BUTTON_A: saveDemoProgram(+1); break;
+    case BUTTON_C: saveDemoProgram(-1); break;
+    case BUTTON_STOP:
+      if (heater.state == 0x00) startDemoHeating(millis());
+      else stopDemoHeating(millis());
+      break;
+    case BUTTON_NONE: break;
+  }
+#else
   switch (button) {
     case BUTTON_A:
       if (!commandPower(+1)) Serial.println("[BUTTON] A: power-up command rejected");
@@ -513,6 +577,7 @@ void handlePhysicalButton(PhysicalButton button) {
     case BUTTON_NONE:
       break;
   }
+#endif
 }
 
 void physicalButtonsTask(uint32_t now) {
@@ -730,6 +795,19 @@ String buildWifiStatusJson() {
   return json;
 }
 
+void setupDemoOta() {
+  WiFi.mode(WIFI_AP);
+  if (!WiFi.softAP(AP_SSID, AP_PASSWORD))
+    Serial.println("[ERROR] Demo Wi-Fi access point failed");
+  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
+    request->redirect("/update");
+  });
+  ElegantOTA.begin(&server, OTA_USERNAME, OTA_PASSWORD);
+  server.begin();
+  Serial.printf("[WiFi] DEMO AP %s, IP %s; OTA: /update\\n",
+                AP_SSID, WiFi.softAPIP().toString().c_str());
+}
+
 void setupWeb() {
   WiFi.mode(WIFI_AP_STA);
   WiFi.setAutoReconnect(true);
@@ -843,8 +921,10 @@ void setup() {
   if (oledReady) oledFont.begin(display);
   if (!oledReady) Serial.println("[OLED] Display not found at 0x3C");
 
+#if !AUTOHEATER_DEMO_MODE
   HeaterSerial.setRxBufferSize(1024);
   HeaterSerial.begin(HEATER_BAUD, SERIAL_8N1, PIN_HEATER_RX, PIN_HEATER_TX);
+#endif
 
   const uint32_t now = millis();
   lastUserActivityMs = now;
@@ -852,18 +932,36 @@ void setup() {
   lastPanelActivityMs = now;
   lastSilentPollMs = now - SILENT_POLL_INTERVAL_MS;
   loadPowerProgram();
+#if AUTOHEATER_DEMO_MODE
+  heater.state = 0x00;
+  heater.stateReceived = true;
+  heater.error = 0xFF;
+  heater.errorReceived = true;
+  heater.nodeTemperature = 20.0f;
+  heater.lastResponseMs = now;
+  setupDemoOta();
+#else
   setupWeb();
+#endif
 }
 
 void loop() {
+#if !AUTOHEATER_DEMO_MODE
   pumpRx();
+#endif
   const uint32_t now = millis();
+#if !AUTOHEATER_DEMO_MODE
   wifiTask(now);
+#endif
   physicalButtonsTask(now);
   oledPowerTask(now);
+#if AUTOHEATER_DEMO_MODE
+  demoTask(now);
+#else
   expirePendingResponse(now);
   silentPollTask(now);
   injectTask();
+#endif
 
   if (uint32_t(now - lastUiUpdateMs) >= UI_UPDATE_INTERVAL_MS) {
     lastUiUpdateMs = now;
