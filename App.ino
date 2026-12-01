@@ -832,7 +832,7 @@ void setupWeb() {
 void setup() {
   Serial.begin(CONSOLE_BAUD);
   delay(200);
-  Serial.println("\nAutoheater ESP32 v0.0.6");
+  Serial.println("\nAutoheater ESP32 v0.0.8");
   pinMode(BUTTON_ADC_PIN, INPUT);
   analogReadResolution(12);
   analogSetPinAttenuation(BUTTON_ADC_PIN, ADC_11db);
