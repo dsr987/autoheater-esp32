@@ -1,15 +1,10 @@
 /*
  * Autoheater ESP32
- * FIRMWARE_VERSION: 0.0.6
+ * FIRMWARE_VERSION: 0.0.7
  * CHANGELOG_START
- * - Добавлена поддержка ESP32-C3 SuperMini с UART RX GPIO4, TX GPIO3 и OLED I²C GPIO6/GPIO7.
- * - Добавлены три физические кнопки через резистивную матрицу на ADC1 GPIO1 с антидребезгом.
- * - Физические кнопки отправляют те же команды, что и веб-интерфейс; пороги ADC вынесены в блок BUTTON ADC CALIBRATION.
- * - Добавлено сохранение выбранной ступени мощности 1–5 в NVS и восстановление при запуске.
- * - Подтверждены состояния 0x00 (ожидание) и 0x04 (продувка после остановки); 0x0D — гипотеза «дожиг топлива».
- * - В веб-интерфейсе отображаются текст состояния и код состояния; OLED показывает только текст.
- * - Добавлена вторая антенна-заглушка для будущего отображения RSSI телефона в Android-приложении.
- * - Wi-Fi Dual Mode: точка доступа и подключение к домашней сети.
+ * - Пороги кнопок ADC1 GPIO1 откалиброваны по измерениям собранной платы: A ≈ 3,3 В, STOP ≈ 1,6 В, C ≈ 1,1 В.
+ * - Сохранён антидребезг 50 мс, сканирование каждые 10 мс и однократное действие на одно нажатие до отпускания.
+ * - Документация сборки обновлена под фактически использованную резистивную цепочку кнопок.
  * CHANGELOG_END
  *
  * Единственный исходник прошивки. index.html в корне репозитория встраивается
@@ -43,16 +38,16 @@ constexpr int PIN_HEATER_RX = 4, PIN_HEATER_TX = 3;
 constexpr int PIN_OLED_SDA = 6, PIN_OLED_SCL = 7;
 
 // =====================================================
-// BUTTON ADC CALIBRATION
-// Expected voltage levels from the 10k/20k/30k ladder
-// with a 10k pulldown: A ~= 1650mV, STOP ~= 1100mV,
-// C ~= 825mV. Replace these limits after measuring the
-// assembled board with a multimeter / serial ADC readings.
+// BUTTON ADC CALIBRATION — measured on the assembled board
+// Multimeter readings: A ~= 3300mV, STOP ~= 1600mV,
+// C ~= 1100mV. ESP32-C3 ADC may saturate below 3.3V at
+// 11dB attenuation, so A uses a lower-bound threshold.
+// Keep non-overlapping windows with margin for ADC noise.
 // =====================================================
 constexpr int BUTTON_ADC_PIN = 1;
-constexpr int BUTTON_A_MIN_MV = 1450, BUTTON_A_MAX_MV = 1850;
-constexpr int BUTTON_STOP_MIN_MV = 900, BUTTON_STOP_MAX_MV = 1300;
-constexpr int BUTTON_C_MIN_MV = 650, BUTTON_C_MAX_MV = 900;
+constexpr int BUTTON_A_MIN_MV = 2100, BUTTON_A_MAX_MV = 3600;
+constexpr int BUTTON_STOP_MIN_MV = 1400, BUTTON_STOP_MAX_MV = 1900;
+constexpr int BUTTON_C_MIN_MV = 900, BUTTON_C_MAX_MV = 1250;
 constexpr uint32_t BUTTON_DEBOUNCE_MS = 50;
 constexpr uint32_t BUTTON_SCAN_INTERVAL_MS = 10;
 constexpr uint32_t HEATER_BAUD = 9600;
