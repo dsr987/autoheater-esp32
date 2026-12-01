@@ -1,10 +1,12 @@
 /*
  * Autoheater ESP32
- * FIRMWARE_VERSION: 0.0.8
+ * FIRMWARE_VERSION: 0.0.9
  * CHANGELOG_START
  * - OLED переработан: слева крупный номер программы P1–P5, справа температура и краткий статус отопителя на русском.
  * - OLED автоматически выключается через 5 минут бездействия и пробуждается от физической кнопки или нажатия кнопки веб-интерфейса.
  * - Таймер сна использует разницу millis() без накопительных счётчиков и безопасен при переполнении millis().
+ * - В шапку веб-интерфейса и favicon добавлена фирменная эмблема Autoheater.
+ * - Для pre-release восстановлен штатный режим управления реальным отопителем; demo-режим отключён.
  * CHANGELOG_END
  *
  * Единственный исходник прошивки. index.html в корне репозитория встраивается
@@ -13,7 +15,7 @@
  * UART: RX GPIO16 через делитель 10k/20k; TX GPIO17 только через 1N4148.
  * Общая GND. Никогда не подключать линию 5 В напрямую к GPIO ESP32.
  */
-#define AUTOHEATER_DEMO_MODE 1
+#define AUTOHEATER_DEMO_MODE 0  // Set to 1 only for standalone demo builds
 #define ELEGANTOTA_USE_ASYNC_WEBSERVER 1
 #include <Arduino.h>
 #include <WiFi.h>
