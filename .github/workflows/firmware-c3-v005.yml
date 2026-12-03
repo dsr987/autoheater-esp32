@@ -21,6 +21,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install esptool Python dependency
+        run: python -m pip install --upgrade pyserial
+
       - name: Verify source version
         run: |
           grep -q 'FIRMWARE_VERSION: 0.0.5' App.ino
