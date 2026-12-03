@@ -67,7 +67,7 @@ UART отопителя в демо-сборке не инициализируе
 2. Запусти `ESP32-Auto-Flasher.bat` и выбери **Factory Reset → Basic**. Эта операция полностью стирает Flash и устанавливает универсальную Factory с нужной таблицей разделов.
 3. Подключись к Wi-Fi `ESP32`, пароль `12345678`.
 4. Открой `http://192.168.4.1/update`. Логин и пароль ElegantOTA: `admin` / `admin`.
-5. Загрузи app-only файл `autoheater-esp32.bin` из артефакта сборки или GitHub Release этого проекта.
+5. Загрузи app-only файл из артефакта сборки или GitHub Release: `autoheater-esp32.bin` для классической ESP32 либо `autoheater-esp32-c3.bin` для ESP32-C3. Выбирай файл строго под архитектуру своей платы.
 
 После обновления Factory заменится прошивкой Autoheater, а точка доступа станет `Autoheater`.
 
