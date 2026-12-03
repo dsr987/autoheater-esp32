@@ -10,8 +10,8 @@
  * генератором tools/prepare_sketch.py в web_page.h перед компиляцией.
  *
  * Pinout is selected at compile time:
- * - ESP32: RX16, TX17, OLED SDA21/SCL22, buttons ADC34.
- * - ESP32-C3: RX4, TX3, OLED SDA6/SCL7, buttons ADC1.
+ * - ESP32: RX16, TX17, OLED SDA21/SCL22; no physical buttons, OLED always on.
+ * - ESP32-C3: RX4, TX3, OLED SDA6/SCL7, buttons ADC1 with OLED sleep.
  * RX uses a 10k/20k divider; TX connects to DATA only through 1N4148.
  * Common GND. Never connect the heater's 5V DATA level directly to an ESP32 GPIO.
  */
@@ -45,7 +45,6 @@ constexpr int BUTTON_ADC_PIN = 1;   // ADC1 on ESP32-C3 SuperMini
 #elif defined(CONFIG_IDF_TARGET_ESP32)
 constexpr int PIN_HEATER_RX = 16, PIN_HEATER_TX = 17;
 constexpr int PIN_OLED_SDA = 21, PIN_OLED_SCL = 22;
-constexpr int BUTTON_ADC_PIN = 34;  // ADC1_CH6, input-only pin on classic ESP32
 #else
 #error "Unsupported target: build for classic ESP32 or ESP32-C3"
 #endif
@@ -498,7 +497,7 @@ void requestOledWake() {
 
 void oledPowerTask(uint32_t now) {
   if (!oledReady) return;
-
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
   if (oledWakeRequested) {
     oledWakeRequested = false;
     if (oledSleeping) {
@@ -513,6 +512,12 @@ void oledPowerTask(uint32_t now) {
     display.ssd1306_command(SSD1306_DISPLAYOFF);
     oledSleeping = true;
   }
+#else
+  // Classic ESP32 has no physical buttons to wake the display: keep OLED on.
+  (void)now;
+  oledWakeRequested = false;
+  oledSleeping = false;
+#endif
 }
 
 void saveDemoProgram(int direction) {
@@ -923,9 +928,11 @@ void setup() {
   Serial.begin(CONSOLE_BAUD);
   delay(200);
   Serial.println("\nAutoheater ESP32 v0.0.9");
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
   pinMode(BUTTON_ADC_PIN, INPUT);
   analogReadResolution(12);
   analogSetPinAttenuation(BUTTON_ADC_PIN, ADC_11db);
+#endif
 
   Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
   Wire.setClock(400000);
@@ -965,7 +972,9 @@ void loop() {
 #if !AUTOHEATER_DEMO_MODE
   wifiTask(now);
 #endif
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
   physicalButtonsTask(now);
+#endif
   oledPowerTask(now);
 #if AUTOHEATER_DEMO_MODE
   demoTask(now);
