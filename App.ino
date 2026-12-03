@@ -4,13 +4,17 @@
  * CHANGELOG_START
  * - В шапку веб-интерфейса и favicon добавлена фирменная эмблема Autoheater.
  * - Для pre-release восстановлен штатный режим управления реальным отопителем; demo-режим отключён.
+ * - Добавлена поддержка классической ESP32 с отдельной распиновкой; функциональность сохранена общей с ESP32-C3.
  * CHANGELOG_END
  *
  * Единственный исходник прошивки. index.html в корне репозитория встраивается
  * генератором tools/prepare_sketch.py в web_page.h перед компиляцией.
  *
- * UART: RX GPIO16 через делитель 10k/20k; TX GPIO17 только через 1N4148.
- * Общая GND. Никогда не подключать линию 5 В напрямую к GPIO ESP32.
+ * Pinout is selected at compile time:
+ * - ESP32: RX16, TX17, OLED SDA21/SCL22, buttons ADC34.
+ * - ESP32-C3: RX4, TX3, OLED SDA6/SCL7, buttons ADC1.
+ * RX uses a 10k/20k divider; TX connects to DATA only through 1N4148.
+ * Common GND. Never connect the heater's 5V DATA level directly to an ESP32 GPIO.
  */
 #define AUTOHEATER_DEMO_MODE 0  // Set to 1 only for standalone demo builds
 #define ELEGANTOTA_USE_ASYNC_WEBSERVER 1
@@ -34,17 +38,27 @@ constexpr char AP_SSID[] = "Autoheater";
 constexpr char AP_PASSWORD[] = "12345678";  // Заменить перед эксплуатацией.
 constexpr char OTA_USERNAME[] = "admin";    // Заменить перед эксплуатацией.
 constexpr char OTA_PASSWORD[] = "admin";    // Заменить перед эксплуатацией.
+// Board-specific pins only; heater protocol and application logic are shared.
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
 constexpr int PIN_HEATER_RX = 4, PIN_HEATER_TX = 3;
 constexpr int PIN_OLED_SDA = 6, PIN_OLED_SCL = 7;
+constexpr int BUTTON_ADC_PIN = 1;   // ADC1 on ESP32-C3 SuperMini
+#elif defined(CONFIG_IDF_TARGET_ESP32)
+constexpr int PIN_HEATER_RX = 16, PIN_HEATER_TX = 17;
+constexpr int PIN_OLED_SDA = 21, PIN_OLED_SCL = 22;
+constexpr int BUTTON_ADC_PIN = 34;  // ADC1_CH6, input-only pin on classic ESP32
+#else
+#error "Unsupported target: build for classic ESP32 or ESP32-C3"
+#endif
 
 // =====================================================
-// BUTTON ADC CALIBRATION — measured on the assembled board
-// Multimeter readings: A ~= 3300mV, STOP ~= 1600mV,
-// C ~= 1100mV. ESP32-C3 ADC may saturate below 3.3V at
-// 11dB attenuation, so A uses a lower-bound threshold.
+// BUTTON ADC CALIBRATION — measured on the assembled C3 matrix.
+// A ~= 3300mV, STOP ~= 1600mV, C ~= 1100mV.
+// On classic ESP32 GPIO34 is ADC1; on C3 GPIO1 is ADC1.
+// 11dB attenuation may saturate near the top of the range,
+// therefore A uses a lower-bound threshold.
 // Keep non-overlapping windows with margin for ADC noise.
 // =====================================================
-constexpr int BUTTON_ADC_PIN = 1;
 constexpr int BUTTON_A_MIN_MV = 2100, BUTTON_A_MAX_MV = 3600;
 constexpr int BUTTON_STOP_MIN_MV = 1400, BUTTON_STOP_MAX_MV = 1900;
 constexpr int BUTTON_C_MIN_MV = 900, BUTTON_C_MAX_MV = 1250;
@@ -909,7 +923,7 @@ void setupWeb() {
 void setup() {
   Serial.begin(CONSOLE_BAUD);
   delay(200);
-  Serial.println("\nAutoheater ESP32 v0.0.8");
+  Serial.println("\nAutoheater ESP32 v0.0.9");
   pinMode(BUTTON_ADC_PIN, INPUT);
   analogReadResolution(12);
   analogSetPinAttenuation(BUTTON_ADC_PIN, ADC_11db);
