@@ -481,6 +481,7 @@ bool commandPower(int direction) {
   return enqueueWriteFloat(0x01, desiredPower);
 }
 
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
 PhysicalButton readPhysicalButton() {
   const int millivolts = analogReadMilliVolts(BUTTON_ADC_PIN);
   buttonLastMillivolts = millivolts;
@@ -489,6 +490,8 @@ PhysicalButton readPhysicalButton() {
   if (millivolts >= BUTTON_C_MIN_MV && millivolts <= BUTTON_C_MAX_MV) return BUTTON_C;
   return BUTTON_NONE;
 }
+#endif
+
 
 void requestOledWake() {
   lastUserActivityMs = millis();
@@ -597,6 +600,7 @@ void handlePhysicalButton(PhysicalButton button) {
 #endif
 }
 
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
 void physicalButtonsTask(uint32_t now) {
   if (uint32_t(now - lastButtonScanMs) < BUTTON_SCAN_INTERVAL_MS) return;
   lastButtonScanMs = now;
@@ -618,6 +622,8 @@ void physicalButtonsTask(uint32_t now) {
       handlePhysicalButton(buttonStable);
   }
 }
+#endif
+
 
 void silentPollTask(uint32_t now) {
   if (uint32_t(now - lastPanelActivityMs) < PANEL_SILENCE_MS) return;
