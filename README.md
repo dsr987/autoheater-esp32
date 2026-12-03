@@ -30,6 +30,7 @@
 | docs/HEATER_PROTOCOL.md | Формат кадров, CRC, регистры и команды |
 | docs/HARDWARE_ASSEMBLY.md | Полная инструкция по сборке и подключению |
 | docs/METHODOLOGY.md | Методика анализа и проверки протокола |
+| docs/NETWORK_INFRASTRUCTURE.md | Модели роутеров, сетевые возможности и план удалённого доступа |
 | docs/decode_heater.py | Декодер CSV-записей Logic 2 |
 | CHANGELOG.md | История изменений из маркеров в App.ino |
 
