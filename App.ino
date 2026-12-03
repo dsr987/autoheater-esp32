@@ -12,7 +12,7 @@
  * Единственный исходник прошивки. index.html в корне репозитория встраивается
  * генератором tools/prepare_sketch.py в web_page.h перед компиляцией.
  *
- * UART: RX GPIO16 через делитель 10k/20k; TX GPIO17 только через 1N4148.
+ * ESP32-C3 SuperMini: UART RX GPIO4 через делитель 10k/20k; TX GPIO3 только через 1N4148. OLED SDA GPIO6, SCL GPIO7.
  * Общая GND. Никогда не подключать линию 5 В напрямую к GPIO ESP32.
  */
 #define ELEGANTOTA_USE_ASYNC_WEBSERVER 1
@@ -36,8 +36,8 @@ constexpr char AP_SSID[] = "Autoheater";
 constexpr char AP_PASSWORD[] = "12345678";  // Заменить перед эксплуатацией.
 constexpr char OTA_USERNAME[] = "admin";    // Заменить перед эксплуатацией.
 constexpr char OTA_PASSWORD[] = "admin";    // Заменить перед эксплуатацией.
-constexpr int PIN_HEATER_RX = 16, PIN_HEATER_TX = 17;
-constexpr int PIN_OLED_SDA = 21, PIN_OLED_SCL = 22;
+constexpr int PIN_HEATER_RX = 4, PIN_HEATER_TX = 3;
+constexpr int PIN_OLED_SDA = 6, PIN_OLED_SCL = 7;
 constexpr uint32_t HEATER_BAUD = 9600;
 constexpr uint32_t CONSOLE_BAUD = 115200;
 constexpr uint32_t FRAME_INTERBYTE_TIMEOUT_MS = 40;
@@ -734,7 +734,7 @@ void setupWeb() {
 void setup() {
   Serial.begin(CONSOLE_BAUD);
   delay(200);
-  Serial.println("\nAutoheater ESP32 v0.0.4");
+  Serial.println("\nAutoheater ESP32 v0.0.5 (ESP32-C3)");
   Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
   Wire.setClock(400000);
   oledReady = display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
