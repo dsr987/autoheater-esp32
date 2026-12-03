@@ -1,0 +1,80 @@
+name: ESP32-C3 v0.0.5 build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - test/v0.0.5-esp32-c3
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify source version
+        run: |
+          grep -q 'FIRMWARE_VERSION: 0.0.5' App.ino
+
+      - name: Install Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Install ESP32 Arduino Core 2.0.9
+        run: |
+          set -euo pipefail
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@2.0.9
+
+      - name: Install libraries
+        run: |
+          set -euo pipefail
+          arduino-cli lib update-index
+          arduino-cli lib install "AsyncTCP@1.1.4"
+          arduino-cli lib install "ESPAsyncWebServer@3.1.0"
+          arduino-cli lib install "ElegantOTA@3.1.0"
+          arduino-cli lib install "Adafruit SSD1306"
+          arduino-cli lib install "Adafruit GFX Library"
+          arduino-cli lib install "U8g2_for_Adafruit_GFX"
+          arduino-cli lib install "Adafruit BusIO"
+
+      - name: Prepare sketch
+        run: python3 tools/prepare_sketch.py "$RUNNER_TEMP/Autoheater"
+
+      - name: Compile ESP32-C3 firmware
+        run: |
+          set -euo pipefail
+          mkdir -p dist "$RUNNER_TEMP/autoheater-c3-build"
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32c3 \
+            --build-property compiler.cpp.extra_flags="-DELEGANTOTA_USE_ASYNC_WEBSERVER=1" \
+            --build-path "$RUNNER_TEMP/autoheater-c3-build" \
+            "$RUNNER_TEMP/Autoheater"
+          APP="$RUNNER_TEMP/autoheater-c3-build/Autoheater.ino.bin"
+          test -s "$APP"
+          APP_SIZE="$(stat -c%s "$APP")"
+          OTA_SLOT_SIZE=$((0x140000))
+          if [ "$APP_SIZE" -gt "$OTA_SLOT_SIZE" ]; then
+            echo "::error::Firmware exceeds 0x140000 OTA slot"
+            exit 1
+          fi
+          cp "$APP" dist/autoheater-esp32-c3-v0.0.5.bin
+          sha256sum dist/autoheater-esp32-c3-v0.0.5.bin > dist/autoheater-esp32-c3-v0.0.5.bin.sha256
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: autoheater-esp32-c3-v0.0.5
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
