@@ -295,6 +295,8 @@ bool heaterCanStart() {
   return heaterIsLive() && heaterStateIsFresh() && heater.state == 0x00 &&
          heaterErrorIsFresh() && heater.error == 0xFF;
 }
+void requestOledWake();
+int selectedPowerLevel(float power);
 bool heaterCanAdjustPower() {
   if (!heaterIsLive() || !heaterStateIsFresh() ||
       !heaterErrorIsFresh() || heater.error != 0xFF) return false;
@@ -731,7 +733,7 @@ void broadcastState() {
   const bool staConnected = WiFi.status() == WL_CONNECTED;
   const int wifiRssi = staConnected ? WiFi.RSSI() : -127;
   const float shownPower = currentPowerValue();
-  const bool powerValid = isfinite(shownPower);
+  const bool powerValid = isfinite(shownPower) && heaterIsLive();
   const int displayedProgram = powerValid ? selectedPowerLevel(shownPower) : savedProgramLevel;
   const bool stateValid = heaterStateIsFresh();
   const bool errorValid = heaterErrorIsFresh();
@@ -745,13 +747,13 @@ void broadcastState() {
   const bool canStart = heaterCanStart();
   const bool canPower = heaterCanAdjustPower() && powerValid;
   snprintf(json,sizeof(json),
-    "{\"st\":%u,\"stateValid\":%s,\"step\":%u,\"stepValid\":%s,\"program\":%d,"
+    "{\"st\":%u,\"stateValid\":%s,\"step\":%u,\"stepValid\":%s,\"program\":%d,\"programValid\":%s,"
     "\"err\":\"%02X\",\"errorValid\":%s,\"t\":%.1f,\"temperatureValid\":%s,"
     "\"v\":%.2f,\"voltageValid\":%s,\"fan\":%lu,\"fanValid\":%s,"
     "\"dose\":%lu,\"doseValid\":%s,\"tp\":%.1f,\"panelTemperatureValid\":%s,"
     "\"pw\":%.0f,\"powerValid\":%s,\"hp\":%s,\"heaterPowerValid\":%s,"
     "\"override\":%s,\"live\":%s,\"canStart\":%s,\"canPower\":%s,\"rssi\":%d,\"sta\":%s}",
-    heater.state,stateValid?"true":"false",heater.step,stepValid?"true":"false",displayedProgram,
+    heater.state,stateValid?"true":"false",heater.step,stepValid?"true":"false",displayedProgram,powerValid?"true":"false",
     heater.error,errorValid?"true":"false",
     isfinite(heater.nodeTemperature)?heater.nodeTemperature:0.0f,temperatureValid?"true":"false",
     isfinite(heater.voltage)?heater.voltage:0.0f,voltageValid?"true":"false",
