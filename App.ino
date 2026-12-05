@@ -305,8 +305,8 @@ bool heaterCanAdjustPower() {
   if (!heaterIsLive() || !heaterStateIsFresh() ||
       !heaterErrorIsFresh() || heater.error != 0xFF) return false;
   switch (heater.state) {
-    case 0x20: case 0x24: case 0x25: case 0x27:
-    case 0x2F: case 0x38: case 0x2E:
+    // Allow power changes only after flame detection, during ramp or established burn.
+    case 0x25: case 0x27: case 0x2F: case 0x2E:
       return true;
     default:
       return false;
