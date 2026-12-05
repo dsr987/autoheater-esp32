@@ -4,13 +4,20 @@
  * CHANGELOG_START
  * - В шапку веб-интерфейса и favicon добавлена фирменная эмблема Autoheater.
  * - Для pre-release восстановлен штатный режим управления реальным отопителем; demo-режим отключён.
+ * - Команды из WebSocket и настройка Wi-Fi обрабатываются в основном цикле ESP32, без изменения UART-очереди из асинхронных callback.
+ * - Пуск разрешается только при свежем состоянии ожидания 0x00 и подтверждённом отсутствии ошибки; изменение мощности — только при свежем рабочем состоянии.
+ * - Для регистров телеметрии добавлены отдельные признаки актуальности; веб-интерфейс больше не выдаёт нулевые значения за полученные измерения.
+ * - Отображаемая ступень мощности синхронизируется с последним актуальным значением мощности штатного пульта или отопителя.
  * CHANGELOG_END
  *
  * Единственный исходник прошивки. index.html в корне репозитория встраивается
  * генератором tools/prepare_sketch.py в web_page.h перед компиляцией.
  *
- * UART: RX GPIO16 через делитель 10k/20k; TX GPIO17 только через 1N4148.
- * Общая GND. Никогда не подключать линию 5 В напрямую к GPIO ESP32.
+ * Pinout is selected at compile time:
+ * - ESP32: RX16, TX17, OLED SDA21/SCL22; no physical buttons, OLED always on.
+ * - ESP32-C3: RX4, TX3, OLED SDA6/SCL7, buttons ADC1 with OLED sleep.
+ * RX uses a 10k/20k divider; TX connects to DATA only through 1N4148.
+ * Common GND. Never connect the heater's 5V DATA level directly to an ESP32 GPIO.
  */
 #define AUTOHEATER_DEMO_MODE 0  // Set to 1 only for standalone demo builds
 #define ELEGANTOTA_USE_ASYNC_WEBSERVER 1
@@ -18,6 +25,8 @@
 #include <WiFi.h>
 #include <Preferences.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <freertos/semphr.h>
 #include <AsyncTCP.h>
 #include <ESPAsyncWebServer.h>
 #include <ElegantOTA.h>
@@ -34,17 +43,26 @@ constexpr char AP_SSID[] = "Autoheater";
 constexpr char AP_PASSWORD[] = "12345678";  // Заменить перед эксплуатацией.
 constexpr char OTA_USERNAME[] = "admin";    // Заменить перед эксплуатацией.
 constexpr char OTA_PASSWORD[] = "admin";    // Заменить перед эксплуатацией.
+// Board-specific pins only; heater protocol and application logic are shared.
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
 constexpr int PIN_HEATER_RX = 4, PIN_HEATER_TX = 3;
 constexpr int PIN_OLED_SDA = 6, PIN_OLED_SCL = 7;
+constexpr int BUTTON_ADC_PIN = 1;   // ADC1 on ESP32-C3 SuperMini
+#elif defined(CONFIG_IDF_TARGET_ESP32)
+constexpr int PIN_HEATER_RX = 16, PIN_HEATER_TX = 17;
+constexpr int PIN_OLED_SDA = 21, PIN_OLED_SCL = 22;
+#else
+#error "Unsupported target: build for classic ESP32 or ESP32-C3"
+#endif
 
 // =====================================================
-// BUTTON ADC CALIBRATION — measured on the assembled board
-// Multimeter readings: A ~= 3300mV, STOP ~= 1600mV,
-// C ~= 1100mV. ESP32-C3 ADC may saturate below 3.3V at
-// 11dB attenuation, so A uses a lower-bound threshold.
+// BUTTON ADC CALIBRATION — measured on the assembled C3 matrix.
+// A ~= 3300mV, STOP ~= 1600mV, C ~= 1100mV.
+// On classic ESP32 GPIO34 is ADC1; on C3 GPIO1 is ADC1.
+// 11dB attenuation may saturate near the top of the range,
+// therefore A uses a lower-bound threshold.
 // Keep non-overlapping windows with margin for ADC noise.
 // =====================================================
-constexpr int BUTTON_ADC_PIN = 1;
 constexpr int BUTTON_A_MIN_MV = 2100, BUTTON_A_MAX_MV = 3600;
 constexpr int BUTTON_STOP_MIN_MV = 1400, BUTTON_STOP_MAX_MV = 1900;
 constexpr int BUTTON_C_MIN_MV = 900, BUTTON_C_MAX_MV = 1250;
@@ -73,6 +91,17 @@ constexpr uint8_t POLL_REGISTERS[] = {0x50, 0x0C, 0x0B, 0x20, 0x24, 0x16, 0x10, 
 HardwareSerial HeaterSerial(1);
 AsyncWebServer server(80);
 AsyncWebSocket websocket("/ws");
+
+enum WebCommand : uint8_t { WEB_CMD_START, WEB_CMD_STOP, WEB_CMD_POWER_UP, WEB_CMD_POWER_DOWN, WEB_CMD_WAKE };
+enum WifiCommandType : uint8_t { WIFI_CMD_CONFIG = 1, WIFI_CMD_CLEAR = 2 };
+struct WifiCommand {
+  uint8_t type = 0;
+  char ssid[33] = {};
+  char password[64] = {};
+};
+QueueHandle_t webCommandQueue = nullptr;
+QueueHandle_t wifiCommandQueue = nullptr;
+SemaphoreHandle_t wifiStateMutex = nullptr;
 bool wifiConfigured = false;
 bool wifiConnecting = false;
 String wifiSsid, wifiPassword;
@@ -88,7 +117,11 @@ struct HeaterState {
   uint8_t state = 0, step = 0, error = 0xFF;
   float nodeTemperature = NAN, voltage = NAN, panelTemperature = NAN;
   uint32_t fanRpm = 0, fuelDoses = 0, lastResponseMs = 0;
+  uint32_t lastStateMs = 0, lastErrorMs = 0, lastStepMs = 0;
+  uint32_t lastTemperatureMs = 0, lastVoltageMs = 0, lastPanelTemperatureMs = 0;
+  uint32_t lastFanMs = 0, lastFuelDosesMs = 0;
   bool stateReceived = false, errorReceived = false;
+  bool stepReceived = false, fanReceived = false, fuelDosesReceived = false;
 } heater;
 
 struct ParsedFrame {
@@ -163,6 +196,8 @@ TxFrame txQueue[TX_QUEUE_SIZE];
 size_t txHead = 0, txTail = 0;
 
 float panelPower = NAN, heaterPower = NAN, desiredPower = POWER_LEVELS[0];
+uint32_t panelPowerAtMs = 0, heaterPowerAtMs = 0;
+bool panelPowerReceived = false, heaterPowerReceived = false;
 uint8_t savedProgramLevel = 1;
 bool powerOverride = false, oledReady = false;
 uint8_t pendingRegister = 0xFF;
@@ -236,12 +271,58 @@ bool enqueueRead(uint8_t reg) {
   frame[5] = crc8Maxim(frame, 5);
   return enqueueFrame(frame, sizeof(frame));
 }
+bool telemetryIsFresh(uint32_t timestamp) {
+  return timestamp && uint32_t(millis() - timestamp) < TELEMETRY_STALE_MS;
+}
 bool heaterIsLive() {
 #if AUTOHEATER_DEMO_MODE
   return true;
 #else
-  return heater.lastResponseMs &&
-         uint32_t(millis() - heater.lastResponseMs) < TELEMETRY_STALE_MS;
+  return telemetryIsFresh(heater.lastResponseMs);
+#endif
+}
+bool heaterStateIsFresh() {
+#if AUTOHEATER_DEMO_MODE
+  return heater.stateReceived;
+#else
+  return heater.stateReceived && telemetryIsFresh(heater.lastStateMs);
+#endif
+}
+bool heaterErrorIsFresh() {
+#if AUTOHEATER_DEMO_MODE
+  return heater.errorReceived;
+#else
+  return heater.errorReceived && telemetryIsFresh(heater.lastErrorMs);
+#endif
+}
+bool heaterCanStart() {
+  return heaterIsLive() && heaterStateIsFresh() && heater.state == 0x00 &&
+         heaterErrorIsFresh() && heater.error == 0xFF;
+}
+void requestOledWake();
+int selectedPowerLevel(float power);
+bool heaterCanAdjustPower() {
+  if (!heaterIsLive() || !heaterStateIsFresh() ||
+      !heaterErrorIsFresh() || heater.error != 0xFF) return false;
+  switch (heater.state) {
+    // Allow power changes only after flame detection, during ramp or established burn.
+    case 0x25: case 0x27: case 0x2F: case 0x2E:
+      return true;
+    default:
+      return false;
+  }
+}
+float currentPowerValue() {
+#if AUTOHEATER_DEMO_MODE
+  return desiredPower;
+#else
+  if (powerOverride && isfinite(desiredPower)) return desiredPower;
+  const bool panelFresh = panelPowerReceived && telemetryIsFresh(panelPowerAtMs);
+  const bool heaterFresh = heaterPowerReceived && telemetryIsFresh(heaterPowerAtMs);
+  if (panelFresh && (!heaterFresh || int32_t(panelPowerAtMs - heaterPowerAtMs) > 0))
+    return panelPower;
+  if (heaterFresh) return heaterPower;
+  return NAN;
 #endif
 }
 void clearPendingResponse() {
@@ -330,11 +411,11 @@ void handlePanelFrame(const ParsedFrame &frame) {
     if(!isKnownRegister(pendingRegister))logUnknownRegister(pendingRegister,frame);
   }else if(frame.command==0x01&&frame.length==5&&frame.data[0]==0x01){
     const float incomingPower=readFloatLE(frame.data+1);if(!isfinite(incomingPower))return;
-    panelPower=incomingPower;recognized=true;
+    panelPower=incomingPower;panelPowerAtMs=millis();panelPowerReceived=true;recognized=true;
     if(powerOverride&&fabsf(incomingPower-desiredPower)>0.5f)enqueueWriteFloat(0x01,desiredPower);
   }else if(frame.command==0x01&&frame.length==2&&(frame.data[0]==0x02||frame.data[0]==0x03)){recognized=true;}
   else if(frame.command==0x20&&frame.length==5&&(frame.data[0]==0x00||frame.data[0]==0x01)){
-    if(frame.data[0]==0x00){const float t=readFloatLE(frame.data+1);if(isfinite(t))heater.panelTemperature=t;}
+    if(frame.data[0]==0x00){const float t=readFloatLE(frame.data+1);if(isfinite(t)){heater.panelTemperature=t;heater.lastPanelTemperatureMs=millis();}}
     recognized=true;
   }
   if(!recognized)logUnknownFrame(frame,0xFF);
@@ -349,19 +430,19 @@ void handleHeaterFrame(const ParsedFrame &frame) {
     case 0x0B:
       if(frame.length==1){
         if(data[0]!=0xFF&&(!heater.errorReceived||heater.error!=data[0]))addDiagnosticEntry(DIAG_UNKNOWN_ERROR,data[0],0x0B,frame.sync,frame.command,frame.length);
-        heater.error=data[0];heater.errorReceived=true;accepted=true;
+        heater.error=data[0];heater.errorReceived=true;heater.lastErrorMs=millis();accepted=true;
       }break;
-    case 0x0C:if(frame.length==4){heater.step=uint8_t(readU32LE(data));accepted=true;}break;
+    case 0x0C:if(frame.length==4){heater.step=uint8_t(readU32LE(data));heater.stepReceived=true;heater.lastStepMs=millis();accepted=true;}break;
     case 0x50:
       if(frame.length==1){
         if(!isConfirmedHeaterState(data[0])&&(!heater.stateReceived||heater.state!=data[0]))addDiagnosticEntry(DIAG_UNKNOWN_STATE,data[0],0x50,frame.sync,frame.command,frame.length);
-        heater.state=data[0];heater.stateReceived=true;accepted=true;
+        heater.state=data[0];heater.stateReceived=true;heater.lastStateMs=millis();accepted=true;
       }break;
-    case 0x20:{if(frame.length==4){const float v=readFloatLE(data);if(isfinite(v)){heater.nodeTemperature=v;accepted=true;}}break;}
-    case 0x24:{if(frame.length==4){const float v=readFloatLE(data);if(isfinite(v)){heater.voltage=v;accepted=true;}}break;}
-    case 0x10:if(frame.length==4){heater.fuelDoses=readU32LE(data);accepted=true;}break;
-    case 0x16:if(frame.length==4){heater.fanRpm=readU32LE(data);accepted=true;}break;
-    case 0x01:{if(frame.length==4){const float v=readFloatLE(data);if(isfinite(v)){heaterPower=v;accepted=true;}}break;}
+    case 0x20:{if(frame.length==4){const float v=readFloatLE(data);if(isfinite(v)){heater.nodeTemperature=v;heater.lastTemperatureMs=millis();accepted=true;}}break;}
+    case 0x24:{if(frame.length==4){const float v=readFloatLE(data);if(isfinite(v)){heater.voltage=v;heater.lastVoltageMs=millis();accepted=true;}}break;}
+    case 0x10:if(frame.length==4){heater.fuelDoses=readU32LE(data);heater.fuelDosesReceived=true;heater.lastFuelDosesMs=millis();accepted=true;}break;
+    case 0x16:if(frame.length==4){heater.fanRpm=readU32LE(data);heater.fanReceived=true;heater.lastFanMs=millis();accepted=true;}break;
+    case 0x01:{if(frame.length==4){const float v=readFloatLE(data);if(isfinite(v)){heaterPower=v;heaterPowerAtMs=millis();heaterPowerReceived=true;accepted=true;}}break;}
     default:logUnknownRegister(pendingRegister,frame);break;
   }
   if(accepted){heater.lastResponseMs=millis();incrementValidFrames();}
@@ -430,6 +511,7 @@ void injectTask() {
 }
 
 bool commandStart() {
+  if (!heaterCanStart()) return false;
   const size_t queued = (txHead + TX_QUEUE_SIZE - txTail) % TX_QUEUE_SIZE;
   if (queued + 6 >= TX_QUEUE_SIZE) return false;
   for (uint8_t i = 0; i < 3; ++i)
@@ -439,18 +521,16 @@ bool commandStart() {
   return true;
 }
 bool commandStop() {
-  // Stop takes priority over queued start/power frames.
+  // Stop supersedes every command that has not yet been transmitted.
   txTail = txHead;
-  bool result = true;
   for (uint8_t i = 0; i < 3; ++i)
-    result = enqueueWriteByte(0x03, 0x00) && result;
-  return result;
+    if (!enqueueWriteByte(0x03, 0x00)) return false;
+  return true;
 }
 bool commandPower(int direction) {
-  if (!heaterIsLive()) return false;
-  const float current = powerOverride ? desiredPower :
-      (isfinite(heaterPower) && heaterPower >= 500.0f ? heaterPower :
-       (isfinite(panelPower) && panelPower >= 500.0f ? panelPower : POWER_LEVELS[0]));
+  if (!heaterCanAdjustPower()) return false;
+  const float current = currentPowerValue();
+  if (!isfinite(current)) return false;
   size_t closest = 0;
   float smallestDifference = INFINITY;
   for (size_t i = 0; i < 5; ++i) {
@@ -458,17 +538,44 @@ bool commandPower(int direction) {
     if (difference < smallestDifference) { smallestDifference = difference; closest = i; }
   }
   const int selected = constrain(int(closest) + direction, 0, 4);
-  desiredPower = POWER_LEVELS[selected];
+  const float nextPower = POWER_LEVELS[selected];
+  // Do not change RAM/NVS state unless the UART command was queued.
+  if (!enqueueWriteFloat(0x01, nextPower)) return false;
+  desiredPower = nextPower;
   savedProgramLevel = uint8_t(selected + 1);
+  powerOverride = true;
   Preferences preferences;
   if (preferences.begin("heater", false)) {
     preferences.putUChar("program", savedProgramLevel);
     preferences.end();
   }
-  powerOverride = true;
-  return enqueueWriteFloat(0x01, desiredPower);
+  return true;
+}
+void processWebCommands() {
+  if (!webCommandQueue) return;
+  WebCommand command;
+  while (xQueueReceive(webCommandQueue, &command, 0) == pdTRUE) {
+    switch (command) {
+      case WEB_CMD_START:
+        if (!commandStart()) Serial.println("[WARN] Start rejected: heater is not confirmed ready or TX queue is full");
+        break;
+      case WEB_CMD_STOP:
+        if (!commandStop()) Serial.println("[WARN] Stop command could not be queued");
+        break;
+      case WEB_CMD_POWER_UP:
+        if (!commandPower(+1)) Serial.println("[WARN] Power-up rejected: heater is not in a confirmed operating state");
+        break;
+      case WEB_CMD_POWER_DOWN:
+        if (!commandPower(-1)) Serial.println("[WARN] Power-down rejected: heater is not in a confirmed operating state");
+        break;
+      case WEB_CMD_WAKE:
+        requestOledWake();
+        break;
+    }
+  }
 }
 
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
 PhysicalButton readPhysicalButton() {
   const int millivolts = analogReadMilliVolts(BUTTON_ADC_PIN);
   buttonLastMillivolts = millivolts;
@@ -477,6 +584,8 @@ PhysicalButton readPhysicalButton() {
   if (millivolts >= BUTTON_C_MIN_MV && millivolts <= BUTTON_C_MAX_MV) return BUTTON_C;
   return BUTTON_NONE;
 }
+#endif
+
 
 void requestOledWake() {
   lastUserActivityMs = millis();
@@ -485,7 +594,7 @@ void requestOledWake() {
 
 void oledPowerTask(uint32_t now) {
   if (!oledReady) return;
-
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
   if (oledWakeRequested) {
     oledWakeRequested = false;
     if (oledSleeping) {
@@ -500,6 +609,12 @@ void oledPowerTask(uint32_t now) {
     display.ssd1306_command(SSD1306_DISPLAYOFF);
     oledSleeping = true;
   }
+#else
+  // Classic ESP32 has no physical buttons to wake the display: keep OLED on.
+  (void)now;
+  oledWakeRequested = false;
+  oledSleeping = false;
+#endif
 }
 
 void saveDemoProgram(int direction) {
@@ -518,9 +633,12 @@ void startDemoHeating(uint32_t now) {
   demoStageStartedMs = now;
   heater.state = DEMO_STATES[0];
   heater.stateReceived = true;
+  heater.lastStateMs = now;
   heater.error = 0xFF;
   heater.errorReceived = true;
+  heater.lastErrorMs = now;
   heater.nodeTemperature = DEMO_TEMPERATURES[0];
+  heater.lastTemperatureMs = now;
   heater.lastResponseMs = now;
 }
 
@@ -529,7 +647,12 @@ void stopDemoHeating(uint32_t now) {
   demoStageIndex = 0;
   heater.state = 0x00;
   heater.stateReceived = true;
+  heater.lastStateMs = now;
+  heater.error = 0xFF;
+  heater.errorReceived = true;
+  heater.lastErrorMs = now;
   heater.nodeTemperature = 20.0f;
+  heater.lastTemperatureMs = now;
   heater.lastResponseMs = now;
 }
 
@@ -541,7 +664,9 @@ void demoTask(uint32_t now) {
   ++demoStageIndex;
   demoStageStartedMs = now;
   heater.state = DEMO_STATES[demoStageIndex];
+  heater.lastStateMs = now;
   heater.nodeTemperature = DEMO_TEMPERATURES[demoStageIndex];
+  heater.lastTemperatureMs = now;
 }
 
 void handlePhysicalButton(PhysicalButton button) {
@@ -567,7 +692,7 @@ void handlePhysicalButton(PhysicalButton button) {
     case BUTTON_STOP:
       // Same protocol actions as the web UI. The heater controller
       // decides what to do after receiving the command.
-      if (heater.stateReceived && heater.state == 0x00) {
+      if (heaterCanStart()) {
         if (!commandStart()) Serial.println("[BUTTON] STOP: start command rejected");
       } else {
         if (!commandStop()) Serial.println("[BUTTON] STOP: stop command queue full");
@@ -579,6 +704,7 @@ void handlePhysicalButton(PhysicalButton button) {
 #endif
 }
 
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
 void physicalButtonsTask(uint32_t now) {
   if (uint32_t(now - lastButtonScanMs) < BUTTON_SCAN_INTERVAL_MS) return;
   lastButtonScanMs = now;
@@ -600,6 +726,8 @@ void physicalButtonsTask(uint32_t now) {
       handlePhysicalButton(buttonStable);
   }
 }
+#endif
+
 
 void silentPollTask(uint32_t now) {
   if (uint32_t(now - lastPanelActivityMs) < PANEL_SILENCE_MS) return;
@@ -616,26 +744,43 @@ void silentPollTask(uint32_t now) {
 void broadcastState() {
   if (!websocket.count()) return;
   const bool live = heaterIsLive();
-  const float shownPower = powerOverride ? desiredPower :
-      (isfinite(heaterPower) ? heaterPower : panelPower);
-  char json[384];
+  char json[640];
   char heaterPowerJson[24];
   if (isfinite(heaterPower)) snprintf(heaterPowerJson, sizeof(heaterPowerJson), "%.0f", heaterPower);
   else strcpy(heaterPowerJson, "null");
   const bool staConnected = WiFi.status() == WL_CONNECTED;
   const int wifiRssi = staConnected ? WiFi.RSSI() : -127;
-  const int displayedProgram = savedProgramLevel;
+  const float shownPower = currentPowerValue();
+  const bool powerValid = isfinite(shownPower) && heaterIsLive();
+  const int displayedProgram = powerValid ? selectedPowerLevel(shownPower) : savedProgramLevel;
+  const bool stateValid = heaterStateIsFresh();
+  const bool errorValid = heaterErrorIsFresh();
+  const bool stepValid = heater.stepReceived && telemetryIsFresh(heater.lastStepMs);
+  const bool temperatureValid = isfinite(heater.nodeTemperature) && telemetryIsFresh(heater.lastTemperatureMs);
+  const bool voltageValid = isfinite(heater.voltage) && telemetryIsFresh(heater.lastVoltageMs);
+  const bool fanValid = heater.fanReceived && telemetryIsFresh(heater.lastFanMs);
+  const bool doseValid = heater.fuelDosesReceived && telemetryIsFresh(heater.lastFuelDosesMs);
+  const bool panelTemperatureValid = isfinite(heater.panelTemperature) && telemetryIsFresh(heater.lastPanelTemperatureMs);
+  const bool heaterPowerValid = heaterPowerReceived && telemetryIsFresh(heaterPowerAtMs);
+  const bool canStart = heaterCanStart();
+  const bool canPower = heaterCanAdjustPower() && powerValid;
   snprintf(json,sizeof(json),
-    "{\"st\":%u,\"step\":%u,\"program\":%d,\"err\":\"%02X\",\"t\":%.1f,\"v\":%.2f,"
-    "\"fan\":%lu,\"dose\":%lu,\"tp\":%.1f,\"pw\":%.0f,\"hp\":%s,"
-    "\"override\":%s,\"live\":%s,\"rssi\":%d,\"sta\":%s}",
-    heater.state,heater.step,displayedProgram,heater.error,
-    isfinite(heater.nodeTemperature)?heater.nodeTemperature:0.0f,
-    isfinite(heater.voltage)?heater.voltage:0.0f,
-    (unsigned long)heater.fanRpm,(unsigned long)heater.fuelDoses,
-    isfinite(heater.panelTemperature)?heater.panelTemperature:0.0f,
-    isfinite(shownPower)?shownPower:0.0f,heaterPowerJson,
-    powerOverride?"true":"false",live?"true":"false",wifiRssi,staConnected?"true":"false");
+    "{\"st\":%u,\"stateValid\":%s,\"step\":%u,\"stepValid\":%s,\"program\":%d,\"programValid\":%s,"
+    "\"err\":\"%02X\",\"errorValid\":%s,\"t\":%.1f,\"temperatureValid\":%s,"
+    "\"v\":%.2f,\"voltageValid\":%s,\"fan\":%lu,\"fanValid\":%s,"
+    "\"dose\":%lu,\"doseValid\":%s,\"tp\":%.1f,\"panelTemperatureValid\":%s,"
+    "\"pw\":%.0f,\"powerValid\":%s,\"hp\":%s,\"heaterPowerValid\":%s,"
+    "\"override\":%s,\"live\":%s,\"canStart\":%s,\"canPower\":%s,\"rssi\":%d,\"sta\":%s}",
+    heater.state,stateValid?"true":"false",heater.step,stepValid?"true":"false",displayedProgram,powerValid?"true":"false",
+    heater.error,errorValid?"true":"false",
+    isfinite(heater.nodeTemperature)?heater.nodeTemperature:0.0f,temperatureValid?"true":"false",
+    isfinite(heater.voltage)?heater.voltage:0.0f,voltageValid?"true":"false",
+    (unsigned long)heater.fanRpm,fanValid?"true":"false",
+    (unsigned long)heater.fuelDoses,doseValid?"true":"false",
+    isfinite(heater.panelTemperature)?heater.panelTemperature:0.0f,panelTemperatureValid?"true":"false",
+    powerValid?shownPower:0.0f,powerValid?"true":"false",heaterPowerJson,heaterPowerValid?"true":"false",
+    powerOverride?"true":"false",live?"true":"false",canStart?"true":"false",canPower?"true":"false",
+    wifiRssi,staConnected?"true":"false");
   websocket.textAll(json);
 }
 
@@ -656,12 +801,13 @@ int selectedPowerLevel(float power) {
 void drawOled() {
   if (!oledReady || oledSleeping) return;
 
-  const int programNumber = savedProgramLevel;
+  const float shownPower = currentPowerValue();
+  const int programNumber = isfinite(shownPower) ? selectedPowerLevel(shownPower) : savedProgramLevel;
   char status[16];
 
-  if (!heaterIsLive()) {
-    strcpy(status, "НЕТ СВЯЗИ");
-  } else if (heater.errorReceived && heater.error != 0xFF) {
+  if (!heaterStateIsFresh()) {
+    strcpy(status, "НЕТ ДАННЫХ");
+  } else if (heaterErrorIsFresh() && heater.error != 0xFF) {
     snprintf(status, sizeof(status), "ОШИБКА %02X", heater.error);
   } else {
     switch (heater.state) {
@@ -732,31 +878,100 @@ void loadWifiCredentials() {
 }
 
 void startWifiStation() {
-  if (!wifiConfigured) return;
-  WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str());
+  String ssid, password;
+  bool configured = false;
+  if (wifiStateMutex) xSemaphoreTake(wifiStateMutex, portMAX_DELAY);
+  configured = wifiConfigured;
+  ssid = wifiSsid;
+  password = wifiPassword;
+  if (wifiStateMutex) xSemaphoreGive(wifiStateMutex);
+  if (!configured || !ssid.length()) return;
+  WiFi.begin(ssid.c_str(), password.c_str());
+  const uint32_t now = millis();
+  if (wifiStateMutex) xSemaphoreTake(wifiStateMutex, portMAX_DELAY);
   wifiConnecting = true;
-  wifiConnectStartedMs = millis();
-  lastWifiAttemptMs = wifiConnectStartedMs;
+  wifiConnectStartedMs = now;
+  lastWifiAttemptMs = now;
+  if (wifiStateMutex) xSemaphoreGive(wifiStateMutex);
 }
 
 void wifiTask(uint32_t now) {
-  if (WiFi.status() == WL_CONNECTED) {
-    wifiConnecting = false;
+  const bool connected = WiFi.status() == WL_CONNECTED;
+  bool configured, connecting;
+  uint32_t connectStarted, lastAttempt;
+  if (wifiStateMutex) xSemaphoreTake(wifiStateMutex, portMAX_DELAY);
+  configured = wifiConfigured;
+  connecting = wifiConnecting;
+  connectStarted = wifiConnectStartedMs;
+  lastAttempt = lastWifiAttemptMs;
+  if (connected) wifiConnecting = false;
+  if (wifiStateMutex) xSemaphoreGive(wifiStateMutex);
+  if (connected) {
     wifiRetryDelayMs = 5000;
     return;
   }
-  if (!wifiConfigured) {
+  if (!configured) {
+    if (wifiStateMutex) xSemaphoreTake(wifiStateMutex, portMAX_DELAY);
     wifiConnecting = false;
+    if (wifiStateMutex) xSemaphoreGive(wifiStateMutex);
     return;
   }
-  if (wifiConnecting && uint32_t(now - wifiConnectStartedMs) >= WIFI_CONNECT_TIMEOUT_MS) {
+  if (connecting && uint32_t(now - connectStarted) >= WIFI_CONNECT_TIMEOUT_MS) {
+    if (wifiStateMutex) xSemaphoreTake(wifiStateMutex, portMAX_DELAY);
     wifiConnecting = false;
     lastWifiAttemptMs = now;
+    if (wifiStateMutex) xSemaphoreGive(wifiStateMutex);
     wifiRetryDelayMs = wifiRetryDelayMs < WIFI_RETRY_MAX_MS / 2
         ? wifiRetryDelayMs * 2 : WIFI_RETRY_MAX_MS;
+    connecting = false;
+    lastAttempt = now;
   }
-  if (!wifiConnecting && uint32_t(now - lastWifiAttemptMs) >= wifiRetryDelayMs)
+  if (!connecting && uint32_t(now - lastAttempt) >= wifiRetryDelayMs)
     startWifiStation();
+}
+void processWifiCommands() {
+  if (!wifiCommandQueue) return;
+  WifiCommand command;
+  while (xQueueReceive(wifiCommandQueue, &command, 0) == pdTRUE) {
+    Preferences preferences;
+    if (!preferences.begin("wifi", false)) {
+      Serial.println("[WiFi] Failed to open credential storage");
+      continue;
+    }
+    if (command.type == WIFI_CMD_CONFIG) {
+      const size_t ssidWritten = preferences.putString("ssid", command.ssid);
+      const size_t passwordWritten = preferences.putString("password", command.password);
+      preferences.end();
+      if (!ssidWritten || (command.password[0] && !passwordWritten)) {
+        Serial.println("[WiFi] Failed to persist credentials");
+        continue;
+      }
+      if (wifiStateMutex) xSemaphoreTake(wifiStateMutex, portMAX_DELAY);
+      wifiSsid = command.ssid;
+      wifiPassword = command.password;
+      wifiConfigured = true;
+      wifiConnecting = false;
+      if (wifiStateMutex) xSemaphoreGive(wifiStateMutex);
+      WiFi.disconnect(false, false);
+      wifiRetryDelayMs = 5000;
+      lastWifiAttemptMs = millis() - wifiRetryDelayMs;
+      startWifiStation();
+      Serial.printf("[WiFi] New credentials queued for SSID %s\n", command.ssid);
+    } else if (command.type == WIFI_CMD_CLEAR) {
+      preferences.clear();
+      preferences.end();
+      if (wifiStateMutex) xSemaphoreTake(wifiStateMutex, portMAX_DELAY);
+      wifiSsid = "";
+      wifiPassword = "";
+      wifiConfigured = false;
+      wifiConnecting = false;
+      if (wifiStateMutex) xSemaphoreGive(wifiStateMutex);
+      WiFi.disconnect(false, false);
+      Serial.println("[WiFi] Stored credentials cleared");
+    } else {
+      preferences.end();
+    }
+  }
 }
 
 String jsonEscape(const String &value) {
@@ -776,16 +991,23 @@ String jsonEscape(const String &value) {
 
 String buildWifiStatusJson() {
   const bool connected = WiFi.status() == WL_CONNECTED;
+  bool configured, connecting;
+  String ssid;
+  if (wifiStateMutex) xSemaphoreTake(wifiStateMutex, portMAX_DELAY);
+  configured = wifiConfigured;
+  connecting = wifiConnecting;
+  ssid = wifiSsid;
+  if (wifiStateMutex) xSemaphoreGive(wifiStateMutex);
   String json;
   json.reserve(220);
   json += "{\"configured\":";
-  json += wifiConfigured ? "true" : "false";
+  json += configured ? "true" : "false";
   json += ",\"connecting\":";
-  json += wifiConnecting ? "true" : "false";
+  json += connecting ? "true" : "false";
   json += ",\"connected\":";
   json += connected ? "true" : "false";
   json += ",\"ssid\":\"";
-  json += jsonEscape(wifiSsid);
+  json += jsonEscape(ssid);
   json += "\",\"ip\":\"";
   json += connected ? WiFi.localIP().toString() : "0.0.0.0";
   json += "\",\"rssi\":";
@@ -839,38 +1061,32 @@ void setupWeb() {
       request->send(400, "application/json", "{\"ok\":false,\"error\":\"Invalid SSID or password length\"}");
       return;
     }
-    Preferences preferences;
-    if (!preferences.begin("wifi", false)) {
-      request->send(500, "application/json", "{\"ok\":false,\"error\":\"Storage unavailable\"}");
+    if (!wifiCommandQueue) {
+      request->send(503, "application/json", "{\"ok\":false,\"error\":\"Command queue unavailable\"}");
       return;
     }
-    preferences.putString("ssid", ssid);
-    preferences.putString("password", password);
-    preferences.end();
-    wifiSsid = ssid;
-    wifiPassword = password;
-    wifiConfigured = true;
-    WiFi.disconnect(false, false);
-    wifiConnecting = false;
-    wifiRetryDelayMs = 5000;
-    lastWifiAttemptMs = millis() - wifiRetryDelayMs;
-    startWifiStation();
+    WifiCommand command;
+    command.type = WIFI_CMD_CONFIG;
+    strlcpy(command.ssid, ssid.c_str(), sizeof(command.ssid));
+    strlcpy(command.password, password.c_str(), sizeof(command.password));
+    if (xQueueSend(wifiCommandQueue, &command, 0) != pdTRUE) {
+      request->send(503, "application/json", "{\"ok\":false,\"error\":\"Wi-Fi command queue full\"}");
+      return;
+    }
     request->send(202, "application/json", "{\"ok\":true}");
   });
   server.on("/wifi/clear", HTTP_POST, [](AsyncWebServerRequest *request) {
-    Preferences preferences;
-    if (!preferences.begin("wifi", false)) {
-      request->send(500, "application/json", "{\"ok\":false,\"error\":\"Storage unavailable\"}");
+    if (!wifiCommandQueue) {
+      request->send(503, "application/json", "{\"ok\":false,\"error\":\"Command queue unavailable\"}");
       return;
     }
-    preferences.clear();
-    preferences.end();
-    wifiSsid = "";
-    wifiPassword = "";
-    wifiConfigured = false;
-    wifiConnecting = false;
-    WiFi.disconnect(false, false);
-    request->send(200, "application/json", "{\"ok\":true}");
+    WifiCommand command;
+    command.type = WIFI_CMD_CLEAR;
+    if (xQueueSend(wifiCommandQueue, &command, 0) != pdTRUE) {
+      request->send(503, "application/json", "{\"ok\":false,\"error\":\"Wi-Fi command queue full\"}");
+      return;
+    }
+    request->send(202, "application/json", "{\"ok\":true}");
   });
   server.on("/diagnostics", HTTP_GET, [](AsyncWebServerRequest *request) {
     String report=buildDiagnosticsReport();
@@ -884,19 +1100,19 @@ void setupWeb() {
     AwsFrameInfo *info = static_cast<AwsFrameInfo *>(arg);
     if (!info->final || info->index != 0 || info->len != length ||
         info->opcode != WS_TEXT || !length || length > 16) return;
-    char command[17] = {};
-    memcpy(command, data, length);
-    if (strcmp(command, "wake") == 0) {
-      requestOledWake();
-    } else if (strcmp(command, "start") == 0) {
-      if (!commandStart()) Serial.println("[WARN] Start rejected: heater offline or TX queue full");
-    } else if (strcmp(command, "stop") == 0) {
-      if (!commandStop()) Serial.println("[WARN] Stop queue full");
-    } else if (strcmp(command, "pup") == 0) {
-      if (!commandPower(+1)) Serial.println("[WARN] Power command rejected");
-    } else if (strcmp(command, "pdown") == 0) {
-      if (!commandPower(-1)) Serial.println("[WARN] Power command rejected");
-    }
+    char value[17] = {};
+    memcpy(value, data, length);
+    WebCommand command;
+    if (strcmp(value, "wake") == 0) command = WEB_CMD_WAKE;
+    else if (strcmp(value, "start") == 0) command = WEB_CMD_START;
+    else if (strcmp(value, "stop") == 0) command = WEB_CMD_STOP;
+    else if (strcmp(value, "pup") == 0) command = WEB_CMD_POWER_UP;
+    else if (strcmp(value, "pdown") == 0) command = WEB_CMD_POWER_DOWN;
+    else return;
+    // AsyncWebServer callbacks only enqueue requests. UART and heater state
+    // are owned by loop(), avoiding cross-task queue/state races.
+    if (!webCommandQueue || xQueueSend(webCommandQueue, &command, 0) != pdTRUE)
+      Serial.println("[WARN] Web command queue full; command dropped");
   });
   server.addHandler(&websocket);
   ElegantOTA.begin(&server, OTA_USERNAME, OTA_PASSWORD);
@@ -909,10 +1125,12 @@ void setupWeb() {
 void setup() {
   Serial.begin(CONSOLE_BAUD);
   delay(200);
-  Serial.println("\nAutoheater ESP32 v0.0.8");
+  Serial.println("\nAutoheater ESP32 v0.0.9");
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
   pinMode(BUTTON_ADC_PIN, INPUT);
   analogReadResolution(12);
   analogSetPinAttenuation(BUTTON_ADC_PIN, ADC_11db);
+#endif
 
   Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
   Wire.setClock(400000);
@@ -924,6 +1142,12 @@ void setup() {
   HeaterSerial.setRxBufferSize(1024);
   HeaterSerial.begin(HEATER_BAUD, SERIAL_8N1, PIN_HEATER_RX, PIN_HEATER_TX);
 #endif
+
+  wifiStateMutex = xSemaphoreCreateMutex();
+  webCommandQueue = xQueueCreate(8, sizeof(WebCommand));
+  wifiCommandQueue = xQueueCreate(2, sizeof(WifiCommand));
+  if (!wifiStateMutex || !webCommandQueue || !wifiCommandQueue)
+    Serial.println("[ERROR] Failed to initialize command queues or Wi-Fi mutex");
 
   const uint32_t now = millis();
   lastUserActivityMs = now;
@@ -937,6 +1161,9 @@ void setup() {
   heater.error = 0xFF;
   heater.errorReceived = true;
   heater.nodeTemperature = 20.0f;
+  heater.lastTemperatureMs = now;
+  heater.lastStateMs = now;
+  heater.lastErrorMs = now;
   heater.lastResponseMs = now;
   setupDemoOta();
 #else
@@ -950,9 +1177,13 @@ void loop() {
 #endif
   const uint32_t now = millis();
 #if !AUTOHEATER_DEMO_MODE
+  processWifiCommands();
+  processWebCommands();
   wifiTask(now);
 #endif
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
   physicalButtonsTask(now);
+#endif
   oledPowerTask(now);
 #if AUTOHEATER_DEMO_MODE
   demoTask(now);
