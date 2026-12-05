@@ -313,6 +313,9 @@ bool heaterCanAdjustPower() {
   }
 }
 float currentPowerValue() {
+#if AUTOHEATER_DEMO_MODE
+  return desiredPower;
+#else
   if (powerOverride && isfinite(desiredPower)) return desiredPower;
   const bool panelFresh = panelPowerReceived && telemetryIsFresh(panelPowerAtMs);
   const bool heaterFresh = heaterPowerReceived && telemetryIsFresh(heaterPowerAtMs);
@@ -320,6 +323,7 @@ float currentPowerValue() {
     return panelPower;
   if (heaterFresh) return heaterPower;
   return NAN;
+#endif
 }
 void clearPendingResponse() {
   awaitingResponse = false;
@@ -629,9 +633,12 @@ void startDemoHeating(uint32_t now) {
   demoStageStartedMs = now;
   heater.state = DEMO_STATES[0];
   heater.stateReceived = true;
+  heater.lastStateMs = now;
   heater.error = 0xFF;
   heater.errorReceived = true;
+  heater.lastErrorMs = now;
   heater.nodeTemperature = DEMO_TEMPERATURES[0];
+  heater.lastTemperatureMs = now;
   heater.lastResponseMs = now;
 }
 
@@ -640,7 +647,12 @@ void stopDemoHeating(uint32_t now) {
   demoStageIndex = 0;
   heater.state = 0x00;
   heater.stateReceived = true;
+  heater.lastStateMs = now;
+  heater.error = 0xFF;
+  heater.errorReceived = true;
+  heater.lastErrorMs = now;
   heater.nodeTemperature = 20.0f;
+  heater.lastTemperatureMs = now;
   heater.lastResponseMs = now;
 }
 
@@ -652,7 +664,9 @@ void demoTask(uint32_t now) {
   ++demoStageIndex;
   demoStageStartedMs = now;
   heater.state = DEMO_STATES[demoStageIndex];
+  heater.lastStateMs = now;
   heater.nodeTemperature = DEMO_TEMPERATURES[demoStageIndex];
+  heater.lastTemperatureMs = now;
 }
 
 void handlePhysicalButton(PhysicalButton button) {
@@ -1147,6 +1161,9 @@ void setup() {
   heater.error = 0xFF;
   heater.errorReceived = true;
   heater.nodeTemperature = 20.0f;
+  heater.lastTemperatureMs = now;
+  heater.lastStateMs = now;
+  heater.lastErrorMs = now;
   heater.lastResponseMs = now;
   setupDemoOta();
 #else
